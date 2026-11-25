@@ -1,0 +1,13 @@
+[SddmGreeterTheme]
+Name=Pinstripe
+Description=Early-Aqua style login: pinstriped card, glassy Fedora emblem, glossy buttons
+Author=Pinstripe contributors
+License=MIT
+Type=sddm-theme
+Version=0.1
+Screenshot=preview.png
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=pinstripe
+Theme-API=2.0
+QtVersion=6

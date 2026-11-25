@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Pinstripe installer
+#
+#   ./install.sh              install everything: login screen, splash, boot screen
+#   ./install.sh sddm         login screen only        (asks for sudo)
+#   ./install.sh splash       splash screen + background sync (no sudo)
+#   ./install.sh plymouth     grey boot screen          (asks for sudo)
+#   ./install.sh uninstall    back to Fedora's defaults (asks for sudo)
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+SDDM_DIR=/usr/share/sddm/themes/pinstripe
+SDDM_CONF=/etc/sddm.conf.d/kde_settings.conf
+# Kept OUTSIDE sddm.conf.d: SDDM reads every file in that folder whatever its
+# name, so a backup in there would override the setting.
+SDDM_BACKUP=/etc/sddm-kde_settings.conf.bak-pinstripe
+PLY_DIR=/usr/share/plymouth/themes/pinstripe-grey
+SPLASH_ID=org.pinstripe.splash
+SPLASH_DIR="$HOME/.local/share/plasma/look-and-feel/$SPLASH_ID"
+UNIT_DIR="$HOME/.config/systemd/user"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------- root parts
+root_sddm() {
+    local dest=$SDDM_DIR
+    rm -rf "$dest.new"
+    cp -r "$here/sddm/pinstripe" "$dest.new"
+    # keep what System Settings saved, and the background picture it copied in
+    if [[ -f "$dest/theme.conf.user" ]]; then
+        cp "$dest/theme.conf.user" "$dest.new/"
+        local bg
+        bg=$(sed -n 's/^background=//p' "$dest/theme.conf.user" | tail -1)
+        bg=${bg#file://}
+        [[ -n "$bg" && "$bg" != /* ]] && bg="$dest/$bg"
+        if [[ -n "$bg" && "$bg" == "$dest/"* && -f "$bg" ]]; then
+            local rel=${bg#"$dest/"}
+            mkdir -p "$dest.new/$(dirname "$rel")"
+            cp -n "$bg" "$dest.new/$rel"
+        fi
+    fi
+    rm -rf "$dest"
+    mv "$dest.new" "$dest"
+    chmod -R a+rX "$dest"
+    command -v restorecon >/dev/null && restorecon -R "$dest" || true
+    say "Login theme installed to $dest"
+
+    mkdir -p /etc/sddm.conf.d
+    touch "$SDDM_CONF"
+    [[ -f "$SDDM_BACKUP" ]] || cp "$SDDM_CONF" "$SDDM_BACKUP"
+    if grep -q '^\[Theme\]' "$SDDM_CONF"; then
+        if sed -n '/^\[Theme\]/,/^\[/p' "$SDDM_CONF" | grep -q '^Current='; then
+            sed -i '/^\[Theme\]/,/^\[/ s/^Current=.*/Current=pinstripe/' "$SDDM_CONF"
+        else
+            sed -i '/^\[Theme\]/a Current=pinstripe' "$SDDM_CONF"
+        fi
+    else
+        printf '\n[Theme]\nCurrent=pinstripe\n' >> "$SDDM_CONF"
+    fi
+    say "Activated in $SDDM_CONF (original saved as $SDDM_BACKUP)"
+    local others
+    others=$(grep -lsE '^Current=' /etc/sddm.conf.d/* | grep -vx "$SDDM_CONF" || true)
+    [[ -z "$others" ]] || warn "these files also set a theme and may override it: $others"
+}
+
+root_plymouth() {
+    rpm -q plymouth-plugin-script >/dev/null || dnf install -y plymouth-plugin-script
+    python3 -c 'import PySide6' 2>/dev/null || dnf install -y python3-pyside6
+
+    local bgrt=/sys/firmware/acpi/bgrt
+    if [[ ! -r $bgrt/image || "$(cat $bgrt/status 2>/dev/null)" != 1 ]]; then
+        warn "this machine's firmware doesn't provide a boot logo (ACPI BGRT); skipping the boot screen"
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp -d)
+    QT_QPA_PLATFORM=offscreen python3 "$here/plymouth/make_theme.py" "$bgrt/image" "$tmp/pinstripe-grey"
+    rm -rf "$PLY_DIR"
+    cp -r "$tmp/pinstripe-grey" "$PLY_DIR"
+    rm -rf "$tmp"
+    chmod -R a+rX "$PLY_DIR"
+    command -v restorecon >/dev/null && restorecon -R "$PLY_DIR" || true
+    say "Rebuilding the initramfs with the boot screen (about a minute)…"
+    plymouth-set-default-theme -R pinstripe-grey
+    say "Boot screen: $(plymouth-set-default-theme)"
+}
+
+root_uninstall() {
+    local prev=breeze
+    for b in "$SDDM_BACKUP" /etc/sddm-kde_settings.conf.bak-lumen; do
+        if [[ -f $b ]]; then
+            prev=$(sed -n '/^\[Theme\]/,/^\[/ s/^Current=//p' "$b" | tail -1)
+            break
+        fi
+    done
+    [[ -z "$prev" || "$prev" == pinstripe ]] && prev=breeze
+    if [[ -f $SDDM_CONF ]]; then
+        sed -i "/^\[Theme\]/,/^\[/ s/^Current=pinstripe$/Current=$prev/" "$SDDM_CONF"
+        say "Login theme set back to $prev"
+    fi
+    rm -rf "$SDDM_DIR"
+    if [[ "$(plymouth-set-default-theme 2>/dev/null)" == pinstripe-grey ]]; then
+        say "Restoring Fedora's boot screen (rebuilds the initramfs)…"
+        plymouth-set-default-theme -R bgrt
+    fi
+    rm -rf "$PLY_DIR"
+}
+
+if [[ "${1:-}" == --as-root ]]; then
+    [[ $EUID -eq 0 ]] || { echo "--as-root must run as root" >&2; exit 1; }
+    "root_$2"
+    exit 0
+fi
+
+as_root() { sudo bash "$here/install.sh" --as-root "$1"; }
+
+# ---------------------------------------------------------------- user parts
+user_splash() {
+    rm -rf "$SPLASH_DIR"
+    mkdir -p "$SPLASH_DIR/contents/splash/images" "$SPLASH_DIR/contents/splash/fonts"
+    cp "$here/splash/metadata.json" "$SPLASH_DIR/"
+    cp "$here/splash/Splash.qml" "$here/sddm/pinstripe/components/BarberPole.qml" "$SPLASH_DIR/contents/splash/"
+    cp "$here/sddm/pinstripe/backgrounds/water.jpg" \
+       "$here/sddm/pinstripe/images/emblem.png" \
+       "$here/sddm/pinstripe/images/stripes.png" "$SPLASH_DIR/contents/splash/images/"
+    cp "$here/sddm/pinstripe/fonts/"* "$SPLASH_DIR/contents/splash/fonts/"
+    kwriteconfig6 --file ksplashrc --group KSplash --key Engine KSplashQML
+    kwriteconfig6 --file ksplashrc --group KSplash --key Theme "$SPLASH_ID"
+    say "Splash installed to $SPLASH_DIR and selected"
+
+    install -Dm755 "$here/sync/pinstripe-splash-sync" "$HOME/.local/bin/pinstripe-splash-sync"
+    mkdir -p "$UNIT_DIR"
+    cp "$here/sync/pinstripe-splash-sync.service" "$here/sync/pinstripe-splash-sync.path" "$UNIT_DIR/"
+    systemctl --user daemon-reload
+    systemctl --user enable --now pinstripe-splash-sync.path >/dev/null
+    systemctl --user enable pinstripe-splash-sync.service >/dev/null
+    if [[ -d $SDDM_DIR ]]; then
+        "$HOME/.local/bin/pinstripe-splash-sync" --force || true
+    fi
+    say "Splash background follows the login screen's (System Settings → Login Screen → Change background)"
+}
+
+user_uninstall() {
+    systemctl --user disable --now pinstripe-splash-sync.path pinstripe-splash-sync.service >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/pinstripe-splash-sync."{path,service} "$HOME/.local/bin/pinstripe-splash-sync" \
+          "$HOME/.cache/pinstripe-splash.stamp"
+    systemctl --user daemon-reload
+    if [[ "$(kreadconfig6 --file ksplashrc --group KSplash --key Theme)" == "$SPLASH_ID" ]]; then
+        kwriteconfig6 --file ksplashrc --group KSplash --key Theme org.kde.breeze.desktop
+    fi
+    rm -rf "$SPLASH_DIR"
+    say "Splash removed; Plasma's Breeze splash selected"
+}
+
+case "${1:-all}" in
+    sddm)      as_root sddm ;;
+    splash)    user_splash ;;
+    plymouth)  as_root plymouth ;;
+    all)       as_root sddm; user_splash; as_root plymouth ;;
+    uninstall) user_uninstall; as_root uninstall ;;
+    *) sed -n '2,8p' "$0"; exit 2 ;;
+esac
+say "Done. Reboot to see it."

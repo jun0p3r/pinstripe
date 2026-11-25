@@ -1,0 +1,7 @@
+DejaVu Sans
+Bitstream Vera Fonts Copyright (c) 2003 Bitstream, Inc.; DejaVu changes are in the public domain.
+Redistributable under the Bitstream Vera / DejaVu license: https://dejavu-fonts.github.io/License.html
+
+EB Garamond (EB Garamond 12)
+Copyright Georg Duffner
+SIL Open Font License 1.1: https://openfontlicense.org/open-font-license-official-text/

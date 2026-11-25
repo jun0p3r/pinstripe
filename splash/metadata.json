@@ -1,0 +1,11 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [ { "Name": "Pinstripe" } ],
+        "Category": "",
+        "Description": "Splash screen matching the Pinstripe login theme",
+        "Id": "org.pinstripe.splash",
+        "License": "MIT",
+        "Name": "Pinstripe"
+    }
+}

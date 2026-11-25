@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy the Pinstripe login background to the Pinstripe splash screen
+
+[Service]
+Type=oneshot
+# give System Settings a moment to finish copying the new picture
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=%h/.local/bin/pinstripe-splash-sync
+
+[Install]
+WantedBy=default.target

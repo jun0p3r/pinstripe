@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the Pinstripe login background setting
+
+[Path]
+PathChanged=/usr/share/sddm/themes/pinstripe/theme.conf.user
+PathChanged=/usr/share/sddm/themes/pinstripe/theme.conf
+Unit=pinstripe-splash-sync.service
+
+[Install]
+WantedBy=default.target

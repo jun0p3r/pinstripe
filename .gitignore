@@ -1,0 +1,6 @@
+# written by System Settings on an installed copy, never part of the theme
+theme.conf.user
+# generated per machine by install.sh
+plymouth/pinstripe-grey/
+__pycache__/
+*.pyc

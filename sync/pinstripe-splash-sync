@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""pinstripe-splash-sync — keep the Pinstripe splash screen's background the
+same as the Pinstripe login screen's.
+
+The login background is whatever System Settings → Login Screen (SDDM) →
+"Change background" saved (theme.conf.user), or the theme's own default.
+The splash screen has no such button, so this copies that picture into the
+splash package. A systemd user path unit runs it whenever the setting changes.
+
+  pinstripe-splash-sync [--force] [--verbose]
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+THEME = os.environ.get("PINSTRIPE_THEME", "/usr/share/sddm/themes/pinstripe")
+SPLASH_IMAGES = os.path.expanduser(
+    "~/.local/share/plasma/look-and-feel/org.pinstripe.splash/contents/splash/images")
+STAMP = os.path.expanduser("~/.cache/pinstripe-splash.stamp")
+verbose = "--verbose" in sys.argv or "-v" in sys.argv
+
+
+def log(*a):
+    if verbose:
+        print(*a, file=sys.stderr)
+
+
+def general(path):
+    out, sect = {}, None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    sect = line
+                elif sect == "[General]" and "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def main():
+    base = general(os.path.join(THEME, "theme.conf"))
+    user = general(os.path.join(THEME, "theme.conf.user"))
+    log("theme.conf.user:", user)
+    pick = lambda *keys, default="": next((d[k] for d in (user, base) for k in keys if d.get(k)), default)
+
+    kind = pick("type", "backgroundType", default="image")
+    if kind == "color":
+        src = "color:" + pick("color", "backgroundColor", default="#6f9fd8")
+    else:
+        rel = pick("backgroundPoster") if kind == "video" else ""
+        rel = rel or pick("background", default="backgrounds/water.jpg")
+        rel = rel[7:] if rel.startswith("file://") else rel
+        src = rel if os.path.isabs(rel) else os.path.join(THEME, rel)
+        if not os.path.isfile(src):
+            print(f"pinstripe-splash-sync: background not found: {src}", file=sys.stderr)
+            return 1
+
+    key = src if src.startswith("color:") else f"{src}|{os.path.getmtime(src)}|{os.path.getsize(src)}"
+    try:
+        if "--force" not in sys.argv and open(STAMP).read() == key:
+            log("unchanged:", src)
+            return 0
+    except FileNotFoundError:
+        pass
+
+    if not os.path.isdir(SPLASH_IMAGES):
+        print(f"pinstripe-splash-sync: splash not installed ({SPLASH_IMAGES})", file=sys.stderr)
+        return 1
+
+    fd, tmp = tempfile.mkstemp(suffix=".jpg", dir=SPLASH_IMAGES)
+    os.close(fd)
+    try:
+        if src.startswith("color:"):
+            cmd = ["magick", "-size", "64x36", "xc:" + src[6:], tmp]
+        elif kind == "video":
+            cmd = ["ffmpeg", "-v", "error", "-y", "-i", src, "-frames:v", "1", "-q:v", "3", tmp]
+        else:
+            cmd = ["magick", src + "[0]", "-auto-orient", "-resize", "2560x1440^>", "-strip", "-quality", "90", tmp]
+        subprocess.run(cmd, check=True, capture_output=True)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(SPLASH_IMAGES, "wallpaper.jpg"))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+    os.makedirs(os.path.dirname(STAMP), exist_ok=True)
+    with open(STAMP, "w") as f:
+        f.write(key)
+    print(f"pinstripe-splash-sync: splash background <- {src}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
