@@ -22,7 +22,9 @@ An early-2000s Aqua look for Fedora KDE, from power-on to desktop:
 
 ## Requirements
 
-- Fedora KDE (Plasma 6, Qt 6) with **SDDM** as the login manager
+- Fedora KDE (Plasma 6, Qt 6). The login screen is an **SDDM** theme; Fedora 43
+  and later log in through Plasma Login Manager instead, which can't load SDDM
+  themes (see *Login manager* below)
 - `python3-pyside6` and `ImageMagick` (for the boot screen and the sync tool;
   the installer adds `plymouth-plugin-script` and PySide6 if missing)
 
@@ -34,9 +36,47 @@ An early-2000s Aqua look for Fedora KDE, from power-on to desktop:
 ./install.sh splash     # splash + background sync (no sudo)
 ./install.sh plymouth   # boot screen              (sudo, rebuilds the initramfs)
 ./install.sh uninstall  # back to Fedora's defaults
+./install.sh --switch-to-sddm        # everything, and swap Plasma Login Manager for SDDM
 ```
 
 Then reboot.
+
+## Login manager
+
+On Fedora 43 and later the installer detects Plasma Login Manager, leaves it
+alone and skips the login screen. `--switch-to-sddm` installs SDDM, disables
+Plasma Login Manager and enables SDDM instead; `./install.sh uninstall`
+switches back.
+
+## Boot screen on HiDPI laptops and Macs
+
+- **Size jump.** Plymouth guesses 1× on the early firmware framebuffer and
+  recomputes 2× from the panel's real DPI once the GPU driver loads, so the
+  boot screen doubled in size a couple of seconds in. The installer pins
+  `DeviceScale=` in `/etc/plymouth/plymouthd.conf` to the scale Plymouth would
+  settle on (uninstall removes it), and draws the logo at that scale.
+- **Firmware drew in another mode.** The 2017 13" MacBook Pro's firmware
+  runs at 2880×1800 while its panel is 2560×1600, so the splash also jumped
+  when the GPU driver switched modes. When the two differ the installer sets
+  `UseSimpledrm=0`: the firmware picture stays up until the GPU driver loads,
+  and the splash starts in the native mode.
+- **No firmware logo.** Macs don't hand their boot logo to the OS (no ACPI
+  BGRT). Without one the theme fades in the distribution's white logo
+  (`/usr/share/pixmaps/system-logo-white.png`). To continue the firmware's own
+  logo, capture it once:
+
+  ```bash
+  ./install.sh capture-logo   # then reboot: one boot shows only the firmware logo,
+                              # saves it to /var/lib/pinstripe and reboots by itself
+  ./install.sh plymouth
+  ```
+
+  The capture boot holds back the GPU driver and Plymouth, reads the EFI
+  framebuffer through `/dev/mem` (`iomem=relaxed`, that boot only) and removes
+  its kernel arguments again before rebooting.
+- **Your own artwork.** `./install.sh plymouth --logo some.svg` draws that
+  shape (white, then the grey gradient) in the captured logo's place, or
+  centred without a capture. No logo artwork ships with this repository.
 
 ## Changing the background
 

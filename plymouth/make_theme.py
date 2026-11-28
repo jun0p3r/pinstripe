@@ -6,15 +6,32 @@ on black, in the firmware's position — then the background eases to classic
 light grey while the logo cross-fades to dark grey, and a classic 12-spoke
 spinner fades in underneath.
 
-  python3 tools/make_plymouth_grey.py <bgrt image> <out theme dir>
+  python3 plymouth/make_theme.py <bgrt image | captured logo | -> <out theme dir> [--scale N] [--logo FILE]
+  python3 plymouth/make_theme.py --print-scale
+  python3 plymouth/make_theme.py --fb-differs
+
+Macs have no ACPI BGRT. Pass the logo captured by capture_logo.py
+(/var/lib/pinstripe/firmware-logo.png, with its .json beside it), or "-" to
+fade in a fallback logo (FALLBACK_LOGOS) instead of continuing the firmware's.
+--logo FILE (SVG or image; its shape is used) draws your own artwork instead,
+placed where the captured firmware logo was, or centred without a capture.
+
+Plymouth draws script images at its device scale (1 or 2). On HiDPI laptops it
+guesses 1 on the early simpledrm framebuffer and switches to 2 when the real GPU
+driver loads, so the picture jumps mid-animation. --print-scale prints the
+scale Plymouth would settle on for the internal panel; install.sh pins it with
+DeviceScale= and passes it here so the BGRT logo is drawn 1:1.
 """
 import glob
+import json
 import math
+import re
+import struct
 import os
 import shutil
 import sys
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPen
 
 GREY = 0xcd                      # classic light-grey boot background
@@ -22,6 +39,85 @@ LOGO_TOP, LOGO_BOTTOM = QColor("#6e6e6e"), QColor("#3c3c3c")
 SPINNER_PX = 44
 FRAMES = 30                      # spinner frames per turn
 SPOKES = 12
+FALLBACK_LOGOS = ("/usr/share/pixmaps/system-logo-white.png",
+                  "/usr/share/pixmaps/fedora_whitelogo_med.png")
+FALLBACK_LOGO_PX = 128           # logical height of the fallback logo
+FALLBACK_VALIGN = 0.40           # fallback logo, a little above centre
+LOGO_GUESS = 0.11                # --logo without a capture: height / screen height, centred
+
+
+def render_logo(path, height_px):
+    """A user-supplied logo (SVG or raster) as white-on-black at height_px."""
+    if path.lower().endswith(".svg"):
+        from PySide6.QtSvg import QSvgRenderer
+        r = QSvgRenderer(path)
+        if not r.isValid():
+            sys.exit(f"can't read {path}")
+        size = r.defaultSize()
+        w = max(1, round(height_px * size.width() / max(1, size.height())))
+        shape = QImage(w, height_px, QImage.Format_ARGB32_Premultiplied)
+        shape.fill(Qt.transparent)
+        p = QPainter(shape)
+        p.setRenderHint(QPainter.Antialiasing)
+        r.render(p, QRectF(0, 0, w, height_px))
+        p.end()
+    else:
+        shape = QImage(path).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        if shape.isNull():
+            sys.exit(f"can't read {path}")
+        shape = shape.scaledToHeight(height_px, Qt.SmoothTransformation)
+    # keep only the shape (alpha), drawn white on black
+    white = QImage(shape.size(), QImage.Format_ARGB32_Premultiplied)
+    white.fill(Qt.white)
+    p = QPainter(white)
+    p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+    p.drawImage(0, 0, shape)
+    p.end()
+    out = QImage(shape.size(), QImage.Format_ARGB32)
+    out.fill(Qt.black)
+    p = QPainter(out)
+    p.drawImage(0, 0, white)
+    p.end()
+    return out
+
+
+def panel():
+    """(width, height, width_mm, height_mm) of the internal panel, else the first
+    connected output; None if nothing is found."""
+    outs = sorted(glob.glob("/sys/class/drm/card*-*"),
+                  key=lambda c: not re.search(r"-(eDP|LVDS|DSI)-", c))
+    for c in outs:
+        try:
+            if open(f"{c}/status").read().strip() != "connected":
+                continue
+            w, h = map(int, open(f"{c}/modes").readline().split("x")[:2])
+        except (OSError, ValueError):
+            continue
+        try:
+            edid = open(f"{c}/edid", "rb").read()
+            wmm, hmm = edid[21] * 10, edid[22] * 10       # EDID stores whole cm
+        except (OSError, IndexError):
+            wmm = hmm = 0
+        return w, h, wmm, hmm
+    return None
+
+
+def firmware_fb():
+    """(width, height) of the EFI framebuffer the firmware drew its logo in."""
+    try:
+        d = open("/sys/kernel/boot_params/data", "rb").read()
+        return struct.unpack_from("<HH", d, 0x12)
+    except (OSError, struct.error):
+        return None
+
+
+def plymouth_scale(w, h, wmm, hmm):
+    """Plymouth's get_device_scale() for a real KMS driver (libply/ply-utils.c)."""
+    if not wmm or not hmm or (wmm, hmm) in ((160, 90), (160, 100), (16, 9), (16, 10)):
+        return 1
+    diag_in = math.hypot(wmm, hmm) / 25.4
+    dpi = math.hypot(w, h) / diag_in
+    return 2 if dpi / (110 if diag_in >= 20 else 135) > 1.625 else 1
 
 
 def luminance_mask(src):
@@ -46,7 +142,16 @@ def tinted(mask, brush_fn):
 
 
 def logos(src_path):
-    src = QImage(src_path).convertToFormat(QImage.Format_ARGB32)
+    return logos_from(QImage(src_path))
+
+
+def logos_from(image):
+    raw = image.convertToFormat(QImage.Format_ARGB32)
+    src = QImage(raw.size(), QImage.Format_ARGB32)
+    src.fill(Qt.black)
+    p = QPainter(src)
+    p.drawImage(0, 0, raw)
+    p.end()
     mask = luminance_mask(src)
     ys = [y for y in range(mask.height()) if any(mask.pixelColor(x, y).alpha() > 40 for x in range(0, mask.width(), 2))]
     top, bottom = (min(ys), max(ys)) if ys else (0, mask.height())
@@ -91,10 +196,10 @@ SCRIPT = r"""// Pinstripe Grey — fade from the firmware screen to a classic gr
 // Generated by make_plymouth_grey.py.
 
 GREY = %(grey).4f;            // background, 0..1
-HOLD = 10;                    // frames showing the firmware look (~0.2 s at 50 fps)
+HOLD = %(hold)d;                    // frames showing the firmware look (~0.2 s at 50 fps)
 FADE = 36;                    // frames for black -> grey (~0.7 s)
 LOGO_VALIGN = %(valign).4f;   // firmware's vertical position for the logo
-SPIN_VALIGN = 0.56;
+SPIN_GAP = 0.5;               // spinner sits this many logo heights below the logo
 
 W = Window.GetWidth();
 H = Window.GetHeight();
@@ -103,6 +208,8 @@ white_img = Image("logo-white.png");
 grey_img = Image("logo-grey.png");
 lx = Math.Int((W - white_img.GetWidth()) / 2);
 ly = Math.Int((H - white_img.GetHeight()) * LOGO_VALIGN);
+
+spin_y = ly + white_img.GetHeight() + Math.Int(white_img.GetHeight() * SPIN_GAP);
 
 logo_white = Sprite(white_img);
 logo_white.SetPosition(lx, ly, 2);
@@ -113,7 +220,7 @@ logo_grey.SetOpacity(0);
 for (i = 0; i < %(frames)d; i++)
     spin_img[i] = Image("throbber-" + (i + 1) + ".png");
 spin = Sprite(spin_img[0]);
-spin.SetPosition(Math.Int((W - spin_img[0].GetWidth()) / 2), Math.Int((H - spin_img[0].GetHeight()) * SPIN_VALIGN), 4);
+spin.SetPosition(Math.Int((W - spin_img[0].GetWidth()) / 2), spin_y, 4);
 spin.SetOpacity(0);
 
 Window.SetBackgroundTopColor(0, 0, 0);
@@ -148,7 +255,7 @@ fun display_password (prompt, bullets) {
     spin.SetOpacity(0);
     entry_img = Image("entry.png");
     ex = Math.Int((W - entry_img.GetWidth()) / 2);
-    ey = Math.Int((H - entry_img.GetHeight()) * SPIN_VALIGN);
+    ey = spin_y;
     global.entry_sprite = Sprite(entry_img);
     global.entry_sprite.SetPosition(ex, ey, 5);
     global.prompt_sprite = Sprite(Image.Text(prompt, 0.25, 0.25, 0.25));
@@ -167,14 +274,92 @@ Plymouth.SetDisplayPasswordFunction(display_password);
 
 
 def main():
-    app = QGuiApplication(sys.argv)
-    src, out = sys.argv[1], sys.argv[2]
+    args = sys.argv[1:]
+    if args == ["--print-scale"]:
+        pn = panel()
+        print(plymouth_scale(*pn) if pn else 1)
+        return
+    if args == ["--fb-differs"]:
+        # 1 when the firmware drew in another mode than the panel's native one
+        # (2017 MacBook Pro 13": 2880x1800 firmware, 2560x1600 panel); the
+        # splash should then wait for the GPU driver instead of using simpledrm
+        pn, fb = panel(), firmware_fb()
+        print(1 if pn and fb and tuple(fb) != pn[:2] else 0)
+        return
+    scale = 1
+    if "--scale" in args:
+        i = args.index("--scale")
+        scale = max(1, int(args[i + 1]))
+        del args[i:i + 2]
+    user_logo = None
+    if "--logo" in args:
+        i = args.index("--logo")
+        user_logo = args[i + 1]
+        del args[i:i + 2]
+    src, out = args[0], args[1]
+
+    app = QGuiApplication(sys.argv[:1])
     if os.path.isdir(out):
         for f in glob.glob(os.path.join(out, "*")):
             os.remove(f)
     os.makedirs(out, exist_ok=True)
 
-    white, grey = logos(src)
+    pn = panel()
+    screen_h = pn[1] if pn else 1080
+    hold = 10
+    meta_path = os.path.splitext(src)[0] + ".json"
+    if user_logo:
+        # user artwork; geometry from the firmware capture when there is one,
+        # else centred like most firmware logos
+        if src != "-" and os.path.exists(meta_path):
+            meta = json.load(open(meta_path))
+            sx = (pn[0] / meta["fb_w"]) if pn else 1
+            sy = (pn[1] / meta["fb_h"]) if pn else 1
+            pad = 8                                     # capture_logo.py's crop margin
+            nh = max(1, round((meta["h"] - 2 * pad) * sy))
+            cy = (meta["y"] + meta["h"] / 2) * sy
+        else:
+            nh = round(screen_h * LOGO_GUESS)
+            cy = screen_h / 2
+        white, grey = logos_from(render_logo(user_logo, nh))
+        valign = max(0.0, cy - nh / 2) / max(1, screen_h - nh)
+    elif src == "-":
+        src = next((f for f in FALLBACK_LOGOS if os.path.exists(f)), None)
+        if not src:
+            sys.exit("no firmware logo and no fallback logo found")
+        white, grey = logos(src)
+        px = FALLBACK_LOGO_PX * scale                    # device pixels
+        white = white.scaledToHeight(px, Qt.SmoothTransformation)
+        grey = grey.scaledToHeight(px, Qt.SmoothTransformation)
+        valign = FALLBACK_VALIGN
+        hold = 0                                        # nothing on screen to continue from
+    elif os.path.exists(meta_path):
+        # logo captured from the firmware framebuffer (capture_logo.py): scale
+        # from the firmware's mode to the panel's native one
+        meta = json.load(open(meta_path))
+        white, grey = logos(src)
+        sx = (pn[0] / meta["fb_w"]) if pn else 1
+        sy = (pn[1] / meta["fb_h"]) if pn else 1
+        nw, nh = round(white.width() * sx), round(white.height() * sy)
+        white = white.scaled(nw, nh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        grey = grey.scaled(nw, nh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        valign = meta["y"] * sy / max(1, screen_h - nh)
+    else:
+        white, grey = logos(src)
+        try:
+            yoff = int(open("/sys/firmware/acpi/bgrt/yoffset").read())
+        except Exception:
+            yoff = 308
+        valign = yoff / max(1, screen_h - white.height())
+
+    # BGRT and the fallback are in device pixels; Plymouth multiplies images
+    # by its device scale, so store them at 1/scale to land 1:1 on the panel.
+    if scale > 1:
+        white = white.scaled(white.width() // scale, white.height() // scale,
+                             Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        grey = grey.scaled(grey.width() // scale, grey.height() // scale,
+                           Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+
     white.save(os.path.join(out, "logo-white.png"))
     grey.save(os.path.join(out, "logo-grey.png"))
     for i in range(FRAMES):
@@ -184,14 +369,8 @@ def main():
         if os.path.exists(p):
             shutil.copy(p, out)
 
-    try:
-        yoff = int(open("/sys/firmware/acpi/bgrt/yoffset").read())
-    except Exception:
-        yoff = 308
-    valign = yoff / (1080 - white.height())
-
     with open(os.path.join(out, "pinstripe-grey.script"), "w") as f:
-        f.write(SCRIPT % {"grey": GREY / 255, "valign": valign, "frames": FRAMES})
+        f.write(SCRIPT % {"grey": GREY / 255, "valign": valign, "frames": FRAMES, "hold": hold})
     with open(os.path.join(out, "pinstripe-grey.plymouth"), "w") as f:
         f.write("""[Plymouth Theme]
 Name=Pinstripe Grey
@@ -202,7 +381,7 @@ ModuleName=script
 ImageDir=/usr/share/plymouth/themes/pinstripe-grey
 ScriptFile=/usr/share/plymouth/themes/pinstripe-grey/pinstripe-grey.script
 """)
-    print(f"theme written to {out} (logo valign {valign:.4f})")
+    print(f"theme written to {out} (logo valign {valign:.4f}, scale {scale}, screen height {screen_h})")
 
 
 if __name__ == "__main__":

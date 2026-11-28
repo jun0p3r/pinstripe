@@ -5,7 +5,15 @@
 #   ./install.sh sddm         login screen only        (asks for sudo)
 #   ./install.sh splash       splash screen + background sync (no sudo)
 #   ./install.sh plymouth     grey boot screen          (asks for sudo)
+#   ./install.sh capture-logo Macs: copy the firmware's logo on the next boot
+#                             (one extra reboot), then run ./install.sh plymouth
+#   --logo FILE               boot screen draws FILE's shape (SVG or image) instead of
+#                             the firmware/distribution logo, where the firmware logo was
 #   ./install.sh uninstall    back to Fedora's defaults (asks for sudo)
+#
+# Fedora 43+ KDE logs in through Plasma Login Manager, which can't load SDDM
+# themes. The login screen is then skipped unless you add --switch-to-sddm,
+# which installs SDDM and makes it the display manager (uninstall switches back).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +24,11 @@ SDDM_CONF=/etc/sddm.conf.d/kde_settings.conf
 # name, so a backup in there would override the setting.
 SDDM_BACKUP=/etc/sddm-kde_settings.conf.bak-pinstripe
 PLY_DIR=/usr/share/plymouth/themes/pinstripe-grey
+PLY_CONF=/etc/plymouth/plymouthd.conf
+PLY_SCALE_MARK="# pinstripe: pinned device scale"
+PLY_DRM_MARK="# pinstripe: start on the GPU driver, not simpledrm"
+CAPTURED_LOGO=/var/lib/pinstripe/firmware-logo.png
+DM_MARK=/etc/pinstripe-switched-from-plasmalogin
 SPLASH_ID=org.pinstripe.splash
 SPLASH_DIR="$HOME/.local/share/plasma/look-and-feel/$SPLASH_ID"
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -24,7 +37,23 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
 
 # ---------------------------------------------------------------- root parts
+uses_plasmalogin() {
+    [[ "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" == */plasmalogin.service ]]
+}
+
 root_sddm() {
+    if uses_plasmalogin; then
+        if [[ "${PINSTRIPE_SWITCH_DM:-0}" != 1 ]]; then
+            warn "this system logs in through Plasma Login Manager, which can't use SDDM themes;"
+            warn "skipping the login screen. Rerun with --switch-to-sddm to install SDDM and use it."
+            return 0
+        fi
+        rpm -q sddm >/dev/null || dnf install -y sddm
+        systemctl disable plasmalogin.service
+        systemctl enable sddm.service
+        touch "$DM_MARK"
+        say "Display manager switched from Plasma Login Manager to SDDM (takes effect on reboot)"
+    fi
     local dest=$SDDM_DIR
     rm -rf "$dest.new"
     cp -r "$here/sddm/pinstripe" "$dest.new"
@@ -69,14 +98,49 @@ root_plymouth() {
     rpm -q plymouth-plugin-script >/dev/null || dnf install -y plymouth-plugin-script
     python3 -c 'import PySide6' 2>/dev/null || dnf install -y python3-pyside6
 
-    local bgrt=/sys/firmware/acpi/bgrt
-    if [[ ! -r $bgrt/image || "$(cat $bgrt/status 2>/dev/null)" != 1 ]]; then
-        warn "this machine's firmware doesn't provide a boot logo (ACPI BGRT); skipping the boot screen"
-        return 0
+    local bgrt=/sys/firmware/acpi/bgrt logo=-
+    if [[ -r $bgrt/image && "$(cat $bgrt/status 2>/dev/null)" == 1 ]]; then
+        logo=$bgrt/image
+    elif [[ -f $CAPTURED_LOGO ]]; then
+        logo=$CAPTURED_LOGO
+        say "Using the firmware logo captured in $CAPTURED_LOGO"
+    else
+        warn "no firmware boot logo (ACPI BGRT, e.g. on Macs); using the distribution logo instead."
+        warn "To keep the firmware's own logo: ./install.sh capture-logo, reboot, then ./install.sh plymouth"
     fi
+
+    # Pin Plymouth's device scale: on HiDPI panels it guesses 1x on the early
+    # simpledrm framebuffer and switches to 2x when the GPU driver loads, which
+    # makes the boot screen jump in size mid-animation.
+    local scale
+    scale=$(QT_QPA_PLATFORM=offscreen python3 "$here/plymouth/make_theme.py" --print-scale)
+    mkdir -p "$(dirname "$PLY_CONF")"
+    touch "$PLY_CONF"
+    sed -i "/^$PLY_SCALE_MARK\$/,+1d" "$PLY_CONF"
+    if ! grep -q '^DeviceScale=' "$PLY_CONF"; then
+        grep -q '^\[Daemon\]' "$PLY_CONF" || printf '[Daemon]\n' >> "$PLY_CONF"
+        sed -i "/^\[Daemon\]/a $PLY_SCALE_MARK\nDeviceScale=$scale" "$PLY_CONF"
+        say "Plymouth device scale pinned to $scale in $PLY_CONF"
+    else
+        scale=$(sed -n 's/^DeviceScale=//p' "$PLY_CONF" | tail -1)
+        say "Plymouth device scale already set to $scale in $PLY_CONF"
+    fi
+
+    # If the firmware drew in another mode than the panel's native one, the
+    # splash would visibly change size when the GPU driver takes over from
+    # simpledrm. Wait for the GPU driver instead; the firmware picture stays
+    # on screen until then.
+    sed -i "/^$PLY_DRM_MARK\$/,+1d" "$PLY_CONF"
+    if [[ "$(python3 "$here/plymouth/make_theme.py" --fb-differs)" == 1 ]] && ! grep -q '^UseSimpledrm=' "$PLY_CONF"; then
+        sed -i "/^\[Daemon\]/a $PLY_DRM_MARK\nUseSimpledrm=0" "$PLY_CONF"
+        say "Firmware and panel modes differ; Plymouth will start on the GPU driver (UseSimpledrm=0)"
+    fi
+
     local tmp
     tmp=$(mktemp -d)
-    QT_QPA_PLATFORM=offscreen python3 "$here/plymouth/make_theme.py" "$bgrt/image" "$tmp/pinstripe-grey"
+    local extra=()
+    [[ -n "${PINSTRIPE_LOGO:-}" ]] && extra=(--logo "$PINSTRIPE_LOGO")
+    QT_QPA_PLATFORM=offscreen python3 "$here/plymouth/make_theme.py" "$logo" "$tmp/pinstripe-grey" --scale "$scale" "${extra[@]}"
     rm -rf "$PLY_DIR"
     cp -r "$tmp/pinstripe-grey" "$PLY_DIR"
     rm -rf "$tmp"
@@ -85,6 +149,12 @@ root_plymouth() {
     say "Rebuilding the initramfs with the boot screen (about a minute)…"
     plymouth-set-default-theme -R pinstripe-grey
     say "Boot screen: $(plymouth-set-default-theme)"
+}
+
+root_capture-logo() {
+    python3 -I "$here/plymouth/capture_logo.py" --arm
+    say "Reboot now. The next boot shows only the firmware logo, saves it and reboots by itself;"
+    say "then run ./install.sh plymouth"
 }
 
 root_uninstall() {
@@ -101,6 +171,14 @@ root_uninstall() {
         say "Login theme set back to $prev"
     fi
     rm -rf "$SDDM_DIR"
+    if [[ -f $DM_MARK ]]; then
+        systemctl disable sddm.service
+        systemctl enable plasmalogin.service
+        rm -f "$DM_MARK"
+        say "Display manager switched back to Plasma Login Manager (takes effect on reboot)"
+    fi
+    [[ -f $PLY_CONF ]] && sed -i -e "/^$PLY_SCALE_MARK\$/,+1d" -e "/^$PLY_DRM_MARK\$/,+1d" "$PLY_CONF"
+    python3 "$here/plymouth/capture_logo.py" --disarm 2>/dev/null || true
     if [[ "$(plymouth-set-default-theme 2>/dev/null)" == pinstripe-grey ]]; then
         say "Restoring Fedora's boot screen (rebuilds the initramfs)…"
         plymouth-set-default-theme -R bgrt
@@ -114,7 +192,7 @@ if [[ "${1:-}" == --as-root ]]; then
     exit 0
 fi
 
-as_root() { sudo bash "$here/install.sh" --as-root "$1"; }
+as_root() { sudo PINSTRIPE_SWITCH_DM="${PINSTRIPE_SWITCH_DM:-0}" PINSTRIPE_LOGO="${PINSTRIPE_LOGO:-}" bash "$here/install.sh" --as-root "$1"; }
 
 # ---------------------------------------------------------------- user parts
 user_splash() {
@@ -154,10 +232,22 @@ user_uninstall() {
     say "Splash removed; Plasma's Breeze splash selected"
 }
 
+args=()
+while (($#)); do
+    case $1 in
+        --switch-to-sddm) PINSTRIPE_SWITCH_DM=1 ;;
+        --logo) PINSTRIPE_LOGO=$(realpath -e "$2"); shift ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+set -- "${args[@]}"
+
 case "${1:-all}" in
     sddm)      as_root sddm ;;
     splash)    user_splash ;;
     plymouth)  as_root plymouth ;;
+    capture-logo) as_root capture-logo ;;
     all)       as_root sddm; user_splash; as_root plymouth ;;
     uninstall) user_uninstall; as_root uninstall ;;
     *) sed -n '2,8p' "$0"; exit 2 ;;
