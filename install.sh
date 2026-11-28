@@ -48,7 +48,9 @@ root_sddm() {
             warn "skipping the login screen. Rerun with --switch-to-sddm to install SDDM and use it."
             return 0
         fi
-        rpm -q sddm >/dev/null || dnf install -y sddm
+        # Fedora 43+ ships no X server: take SDDM's Wayland greeter (kwin), and
+        # sddm-kcm for System Settings -> Login Screen (SDDM)
+        dnf install -y sddm sddm-wayland-plasma sddm-kcm qt6-qtmultimedia
         systemctl disable plasmalogin.service
         systemctl enable sddm.service
         touch "$DM_MARK"
