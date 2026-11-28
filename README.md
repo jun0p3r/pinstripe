@@ -74,6 +74,14 @@ switches back.
   The capture boot holds back the GPU driver and Plymouth, reads the EFI
   framebuffer through `/dev/mem` (`iomem=relaxed`, that boot only) and removes
   its kernel arguments again before rebooting.
+- **Hard cut.** `./install.sh plymouth --hard-white` skips the fade: after
+  the firmware look it cuts straight to white with the logo in grey and the
+  spinner already turning. `make_theme.py` also takes `--background` and
+  `--cut` separately.
+- **End of boot.** Fedora's `plymouth-quit.service` drops to the text console
+  just before the login manager starts. The installer adds a drop-in so it
+  quits with `--retain-splash`, keeping the last frame up until the login
+  screen draws.
 - **Your own artwork.** `./install.sh plymouth --logo some.svg` draws that
   shape (white, then the grey gradient) in the captured logo's place, or
   centred without a capture. No logo artwork ships with this repository.

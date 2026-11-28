@@ -9,6 +9,8 @@
 #                             (one extra reboot), then run ./install.sh plymouth
 #   --logo FILE               boot screen draws FILE's shape (SVG or image) instead of
 #                             the firmware/distribution logo, where the firmware logo was
+#   --hard-white              boot screen cuts straight to white with the spinner
+#                             instead of fading to grey
 #   ./install.sh uninstall    back to Fedora's defaults (asks for sudo)
 #
 # Fedora 43+ KDE logs in through Plasma Login Manager, which can't load SDDM
@@ -28,6 +30,7 @@ PLY_CONF=/etc/plymouth/plymouthd.conf
 PLY_SCALE_MARK="# pinstripe: pinned device scale"
 PLY_DRM_MARK="# pinstripe: start on the GPU driver, not simpledrm"
 CAPTURED_LOGO=/var/lib/pinstripe/firmware-logo.png
+RETAIN_DROPIN=/etc/systemd/system/plymouth-quit.service.d/50-pinstripe-retain-splash.conf
 DM_MARK=/etc/pinstripe-switched-from-plasmalogin
 SPLASH_ID=org.pinstripe.splash
 SPLASH_DIR="$HOME/.local/share/plasma/look-and-feel/$SPLASH_ID"
@@ -141,13 +144,23 @@ root_plymouth() {
     local tmp
     tmp=$(mktemp -d)
     local extra=()
-    [[ -n "${PINSTRIPE_LOGO:-}" ]] && extra=(--logo "$PINSTRIPE_LOGO")
+    [[ -n "${PINSTRIPE_LOGO:-}" ]] && extra+=(--logo "$PINSTRIPE_LOGO")
+    [[ "${PINSTRIPE_HARD_WHITE:-0}" == 1 ]] && extra+=(--background white --cut)
     QT_QPA_PLATFORM=offscreen python3 "$here/plymouth/make_theme.py" "$logo" "$tmp/pinstripe-grey" --scale "$scale" "${extra[@]}"
     rm -rf "$PLY_DIR"
     cp -r "$tmp/pinstripe-grey" "$PLY_DIR"
     rm -rf "$tmp"
     chmod -R a+rX "$PLY_DIR"
     command -v restorecon >/dev/null && restorecon -R "$PLY_DIR" || true
+    # plymouth-quit.service runs a plain "plymouth quit" just before the login
+    # manager starts, which drops to the text console for a moment (a flash of
+    # black or console garbage). Keep the last frame up until the login
+    # manager's compositor takes the display over.
+    mkdir -p "$(dirname "$RETAIN_DROPIN")"
+    printf '[Service]\nExecStart=\nExecStart=-/usr/bin/plymouth quit --retain-splash\n' > "$RETAIN_DROPIN"
+    systemctl daemon-reload
+    say "Boot screen stays up until the login screen draws ($RETAIN_DROPIN)"
+
     say "Rebuilding the initramfs with the boot screen (about a minute)…"
     plymouth-set-default-theme -R pinstripe-grey
     say "Boot screen: $(plymouth-set-default-theme)"
@@ -179,6 +192,7 @@ root_uninstall() {
         rm -f "$DM_MARK"
         say "Display manager switched back to Plasma Login Manager (takes effect on reboot)"
     fi
+    rm -f "$RETAIN_DROPIN" && systemctl daemon-reload
     [[ -f $PLY_CONF ]] && sed -i -e "/^$PLY_SCALE_MARK\$/,+1d" -e "/^$PLY_DRM_MARK\$/,+1d" "$PLY_CONF"
     python3 "$here/plymouth/capture_logo.py" --disarm 2>/dev/null || true
     if [[ "$(plymouth-set-default-theme 2>/dev/null)" == pinstripe-grey ]]; then
@@ -194,7 +208,7 @@ if [[ "${1:-}" == --as-root ]]; then
     exit 0
 fi
 
-as_root() { sudo PINSTRIPE_SWITCH_DM="${PINSTRIPE_SWITCH_DM:-0}" PINSTRIPE_LOGO="${PINSTRIPE_LOGO:-}" bash "$here/install.sh" --as-root "$1"; }
+as_root() { sudo PINSTRIPE_SWITCH_DM="${PINSTRIPE_SWITCH_DM:-0}" PINSTRIPE_LOGO="${PINSTRIPE_LOGO:-}" PINSTRIPE_HARD_WHITE="${PINSTRIPE_HARD_WHITE:-0}" bash "$here/install.sh" --as-root "$1"; }
 
 # ---------------------------------------------------------------- user parts
 user_splash() {
@@ -238,6 +252,7 @@ args=()
 while (($#)); do
     case $1 in
         --switch-to-sddm) PINSTRIPE_SWITCH_DM=1 ;;
+        --hard-white) PINSTRIPE_HARD_WHITE=1 ;;
         --logo) PINSTRIPE_LOGO=$(realpath -e "$2"); shift ;;
         *) args+=("$1") ;;
     esac
